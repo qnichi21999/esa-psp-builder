@@ -1,0 +1,24 @@
+# Only builder sources and documentation can be added by default.
+*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/README.ru.md
+!/BUILD.md
+!/build.py
+!/requirements*.txt
+!/engine/
+!/engine/**/
+!/engine/**/*.cpp
+!/engine/**/*.c
+!/engine/**/*.h
+!/engine/**/*.inc
+!/tools/
+!/tools/*.py
+!/tools/chowdren_extensions/
+!/tools/chowdren_extensions/*.py
+!/patches/
+!/patches/anaconda.patch
+!/patches/COPYING.txt
+!/tests/
+!/tests/*.py

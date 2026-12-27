@@ -1,0 +1,1264 @@
+diff --git a/Chowdren/base/assetfile.cpp b/Chowdren/base/assetfile.cpp
+index 8e61fd4..553f050 100644
+--- a/Chowdren/base/assetfile.cpp
++++ b/Chowdren/base/assetfile.cpp
+@@ -23,9 +23,14 @@ static unsigned int * asset_offsets[] = {
+ 
+ void read_offsets(FileStream & stream, int count, unsigned int * array)
+ {
++#ifdef ESA_PSP_KEYS
++    static_assert(sizeof(unsigned int) == 4, "Expected 32-bit offsets");
++    if (count) stream.read(reinterpret_cast<char *>(array), count * 4);
++#else
+     for (int i = 0; i < count; i++) {
+         array[i] = stream.read_uint32();
+     }
++#endif
+ }
+ 
+ void init_assets(FSFile & fp)
+@@ -65,6 +70,27 @@ void AssetFile::set_item(int index, AssetType type)
+     seek(asset_offsets[type][index]);
+ }
+ 
++#ifdef ESA_PCM_BANK
++#include "esa_image_size.h"
++// The compressed image section fits in about 1.2 MiB. Keep it separate from
++// the PSP heap and decode only the animation frames that are actually used.
++const unsigned char *psp_cached_image(AssetFile &fp, unsigned index, size_t &bytes)
++{
++    alignas(64) static unsigned char packed[esaImageBytes];
++    static int loaded = 0;
++    if (!loaded) {
++        if (!assets_initialized) init_assets(fp);
++        loaded = fp.seek(0) && fp.read(packed, sizeof(packed)) == sizeof(packed) ? 1 : -1;
++    }
++    if (loaded < 0 || index >= IMAGE_COUNT) return NULL;
++    const unsigned start = image_offsets[index];
++    const unsigned end = index+1 == IMAGE_COUNT ? sizeof(packed) : image_offsets[index+1];
++    if (end > sizeof(packed) || start >= end || end-start < 16) return NULL;
++    bytes = end-start;
++    return packed + start;
++}
++#endif
++
+ // temp files
+ 
+ TempPath create_temp_file(const std::string & path)
+diff --git a/Chowdren/base/collision.h b/Chowdren/base/collision.h
+index 0970e19..11dc750 100644
+--- a/Chowdren/base/collision.h
++++ b/Chowdren/base/collision.h
+@@ -331,6 +331,14 @@ public:
+         if (type != NONE_COLLISION)
+             type = TRANSFORM_SPRITE_COLLISION;
+ 
++        // A collapsed sprite has no collision area. Below one 15-bit
++        // fixed-point unit the inverse scale is unsafe to convert.
++        if (!(x_scale >= 1.0f/32768) || !(y_scale >= 1.0f/32768)) {
++            width = height = new_hotspot_x = new_hotspot_y = 0;
++            x_t = y_t = co_divx = co_divy = si_divx = si_divy = 0;
++            update_aabb();
++            return;
++        }
+         float xx = image->width * x_scale;
+         float yy = image->height * y_scale;
+         float x_scale_inv = 1.0f / x_scale;
+diff --git a/Chowdren/base/common.cpp b/Chowdren/base/common.cpp
+index b620427..fe0aad9 100644
+--- a/Chowdren/base/common.cpp
++++ b/Chowdren/base/common.cpp
+@@ -2,6 +2,9 @@
+ #include "fileio.h"
+ #include <string>
+ #include "chowconfig.h"
++#if defined(__PSP__) && defined(ESA_PSP_KEYS)
++#include "esa_perf.h"
++#endif
+ #include "font.h"
+ #include <iterator>
+ #include <iomanip>
+@@ -1311,6 +1314,9 @@ bool Frame::update()
+     }
+ 
+     PROFILE_BEGIN(handle_events);
++#if defined(__PSP__) && defined(ESA_PSP_KEYS)
++    esa_perf::events_start();
++#endif
+     data->handle_events();
+     update_display_center();
+     PROFILE_END();
+@@ -2710,12 +2716,17 @@ int get_joystick_degrees(int n)
+ float get_joystick_axis(int n, int axis)
+ {
+     float v = get_joystick_axis_raw(n, axis);
++#ifdef __PSP__
++    // PSP axes already use the configured dead zone.
++    return v;
++#else
+     if (v > DEADZONE)
+         return (v - DEADZONE) * DEADZONE_MUL;
+     else if (v < -DEADZONE)
+         return (v + DEADZONE) * DEADZONE_MUL;
+     else
+         return 0.0f;
++#endif
+ }
+ 
+ int get_joystick_z(int n)
+diff --git a/Chowdren/base/common.h b/Chowdren/base/common.h
+index 313b2f7..0b17b52 100644
+--- a/Chowdren/base/common.h
++++ b/Chowdren/base/common.h
+@@ -68,17 +68,19 @@ inline int string_size(const std::string & a)
+ 
+ inline std::string lowercase_string(const std::string & str)
+ {
+-	std::string v(str);
+-    std::transform(v.begin(), v.end(), v.begin(),
+-                   static_cast<int (*)(int)>(tolower));
++    // Fusion embeds control bytes in text. Only fold ASCII letters.
++    std::string v(str);
++    for (char &c : v)
++        if (c >= 'A' && c <= 'Z') c = char(c + ('a' - 'A'));
+     return v;
+ }
+ 
+ inline std::string uppercase_string(const std::string & str)
+ {
+-	std::string v(str);
+-    std::transform(v.begin(), v.end(), v.begin(),
+-                   static_cast<int(*)(int)>(toupper));
++    // Fusion embeds control bytes in text. Only fold ASCII letters.
++    std::string v(str);
++    for (char &c : v)
++        if (c >= 'a' && c <= 'z') c = char(c - ('a' - 'A'));
+     return v;
+ }
+ 
+diff --git a/Chowdren/base/desktop/stdiofile.cpp b/Chowdren/base/desktop/stdiofile.cpp
+index ced1e72..03542a4 100644
+--- a/Chowdren/base/desktop/stdiofile.cpp
++++ b/Chowdren/base/desktop/stdiofile.cpp
+@@ -212,6 +212,9 @@ public:
+ 
+ void BaseFile::open(const char * filename, const char * mode)
+ {
++#if defined(__PSP__) && defined(ESA_PSP_KEYS)
++    esa_perf::ReadTime timer;
++#endif
+     flags = 0;
+     bool is_read;
+     switch (*mode) {
+@@ -252,6 +255,9 @@ void BaseFile::open(const char * filename, const char * mode)
+ 
+ bool BaseFile::seek(size_t v, int origin)
+ {
++#if defined(__PSP__) && defined(ESA_PSP_KEYS)
++    esa_perf::ReadTime timer;
++#endif
+     return ((HANDLE_BASE*)handle)->seek(v, origin);
+ }
+ 
+@@ -262,6 +268,10 @@ size_t BaseFile::tell()
+ 
+ size_t BaseFile::read(void * data, size_t size)
+ {
++#if defined(__PSP__) && defined(ESA_PSP_KEYS)
++    esa_perf::ReadTime timer;
++    timer.amount=size;
++#endif
+     return ((HANDLE_BASE*)handle)->read(data, size);
+ }
+ 
+diff --git a/Chowdren/base/frameobject.h b/Chowdren/base/frameobject.h
+index 950da8d..1f0a805 100644
+--- a/Chowdren/base/frameobject.h
++++ b/Chowdren/base/frameobject.h
+@@ -414,7 +414,7 @@ public:
+ 
+     ShaderParameter * find_shader_parameter(unsigned int hash)
+     {
+-        ShaderParameters::const_iterator it;
++        ShaderParameters::iterator it;
+         for (it = shader_parameters->begin(); it != shader_parameters->end();
+              ++it)
+         {
+@@ -610,6 +610,12 @@ public:
+ 
+         items.resize(items.size()-1);
+         back_obj = items.back().obj;
++#ifdef ESA_PSP_KEYS
++        if (items.size() == 1) {
++            back_obj = NULL;
++            items[0].next = LAST_SELECTED;
++        }
++#endif
+     }
+ 
+     void select_single(FrameObject * obj)
+@@ -627,7 +633,9 @@ public:
+ class ObjectIterator
+ {
+ public:
+-    ObjectListItem * items;
++    // Events can append a child of the same type during iteration.
++    // The vector survives reallocation. Its old data pointer does not.
++    ObjectListItems * selection;
+     int index;
+     int last;
+     bool selected;
+@@ -637,7 +645,7 @@ public:
+ #endif
+ 
+     ObjectIterator(ObjectList & list)
+-    : items(&list.items[0]), index(list.items[0].next), last(0), selected(true)
++    : selection(&list.items), index(list.items[0].next), last(0), selected(true)
+     {
+ #ifdef CHOWDREN_ITER_INDEX
+         current_index = 0;
+@@ -646,7 +654,7 @@ public:
+ 
+     FrameObject* operator*() const
+     {
+-        return items[index].obj;
++        return (*selection)[index].obj;
+     }
+ 
+     void operator++()
+@@ -656,7 +664,7 @@ public:
+ #endif
+ 
+         last = selected ? index : last;
+-        index = items[index].next;
++        index = (*selection)[index].next;
+         selected = true;
+     }
+ 
+@@ -668,7 +676,7 @@ public:
+     void deselect()
+     {
+         selected = false;
+-        items[last].next = items[index].next;
++        (*selection)[last].next = (*selection)[index].next;
+     }
+ 
+     bool end() const
+@@ -678,8 +686,8 @@ public:
+ 
+     void select_single()
+     {
+-        items[0].next = index;
+-        items[index].next = LAST_SELECTED;
++        (*selection)[0].next = index;
++        (*selection)[index].next = LAST_SELECTED;
+     }
+ };
+ 
+@@ -866,7 +874,9 @@ class QualifierIterator
+ {
+ public:
+     ObjectList ** lists;
+-    ObjectListItem * items;
++    // Events can append a child of the same type during iteration.
++    // The vector survives reallocation. Its old data pointer does not.
++    ObjectListItems * selection;
+     int list_index;
+     int index;
+     int last;
+@@ -887,7 +897,7 @@ public:
+ 
+     FrameObject* operator*() const
+     {
+-        return items[index].obj;
++        return (*selection)[index].obj;
+     }
+ 
+     void next_list()
+@@ -895,11 +905,11 @@ public:
+         while (true) {
+             ObjectList * list = lists[list_index];
+             if (list == NULL) {
+-                items = NULL;
++                selection = NULL;
+                 break;
+             }
+-            items = &list->items[0];
+-            index = items[0].next;
++            selection = &list->items;
++            index = (*selection)[0].next;
+             if (index != LAST_SELECTED)
+                 break;
+             list_index++;
+@@ -912,7 +922,7 @@ public:
+         current_index++;
+ #endif
+         last = selected ? index : last;
+-        index = items[index].next;
++        index = (*selection)[index].next;
+         selected = true;
+         if (index != LAST_SELECTED)
+             return;
+@@ -929,12 +939,12 @@ public:
+     void deselect()
+     {
+         selected = false;
+-        items[last].next = items[index].next;
++        (*selection)[last].next = (*selection)[index].next;
+     }
+ 
+     bool end()
+     {
+-        return items == NULL;
++        return selection == NULL;
+     }
+ 
+     void select_single()
+@@ -948,8 +958,8 @@ public:
+                 iter->empty_selection();
+             n++;
+         }
+-        items[0].next = index;
+-        items[index].next = LAST_SELECTED;
++        (*selection)[0].next = index;
++        (*selection)[index].next = LAST_SELECTED;
+     }
+ };
+ 
+diff --git a/Chowdren/base/image.cpp b/Chowdren/base/image.cpp
+index 42b29aa..c5e756e 100644
+--- a/Chowdren/base/image.cpp
++++ b/Chowdren/base/image.cpp
+@@ -40,6 +40,10 @@ typedef vector<Image*> ImageList;
+ 
+ static AssetFile image_file;
+ 
++#ifdef ESA_PCM_BANK
++const unsigned char *psp_cached_image(AssetFile &, unsigned, size_t &);
++#endif
++
+ void open_image_file()
+ {
+     if (image_file.is_open())
+@@ -108,6 +112,42 @@ void Image::set_static()
+     flags |= STATIC;
+ }
+ 
++#ifdef ESA_PCM_BANK
++namespace {
++// The export uses full-screen Active frames for fades, menus and cutscenes.
++// Each occupies 50-80 KiB after inflation. Their compressed pixels are already
++// in RAM, so only retain a bounded set of decoded frames across room changes.
++Image *screenFrames[40]={};
++unsigned nextScreenFrame=0;
++unsigned releasedFrames=0;
++bool screen_frame(const Image *img)
++{
++    return (img->flags & (Image::CACHED|Image::FILE|Image::STATIC|Image::KEEP))==Image::CACHED
++        && img->width==160 && img->height>=80 && img->height<=128;
++}
++void reserve_screen_frame(Image *incoming)
++{
++    if (!screen_frame(incoming)) return;
++    for (auto *entry:screenFrames)
++        if (entry==incoming) return;
++    auto *old=screenFrames[nextScreenFrame];
++    if (old && screen_frame(old)) {
++        // Collision objects can outlive a render slot. Preserve the bit mask
++        // and Image address, including frames that have not yet been drawn.
++        if (old->image && !old->alpha.data) old->upload_texture();
++        if (old->tex && old->alpha.data && !old->image) {
++            Render::delete_tex(old->tex);
++            old->tex=0;
++            ++releasedFrames;
++        }
++    }
++    screenFrames[nextScreenFrame]=incoming;
++    nextScreenFrame=(nextScreenFrame+1)%(sizeof(screenFrames)/sizeof(screenFrames[0]));
++}
++}
++unsigned esa_evicted_frames(){return releasedFrames;}
++#endif
++
+ void Image::load()
+ {
+     flags |= USED;
+@@ -121,6 +161,29 @@ void Image::load()
+     }
+ 
+     open_image_file();
++#ifdef ESA_PCM_BANK
++    size_t bytes;
++    if (const unsigned char *p = psp_cached_image(image_file, handle, bytes)) {
++        // The serialized header may be unaligned on MIPS.
++        short dims[6];
++        unsigned size;
++        memcpy(dims, p, 12);
++        memcpy(&size, p+12, 4);
++        width=dims[0]; height=dims[1];
++        hotspot_x=dims[2]; hotspot_y=dims[3];
++        action_x=dims[4]; action_y=dims[5];
++        if (width<=0 || height<=0 || width>2048 || height>2048 ||
++            width*height>1048576 || size!=bytes-16) return;
++        reserve_screen_frame(this);
++        const int n=width*height*4;
++        image=(unsigned char*)STBI_MALLOC(n);
++        if (image && stbi_zlib_decode_buffer((char*)image,n,(const char*)p+16,size)!=n) {
++            stbi_image_free(image);
++            image=NULL;
++        }
++        return;
++    }
++#endif
+     image_file.set_item(handle, AssetFile::IMAGE_DATA);
+     FileStream stream(image_file);
+ 
+@@ -180,6 +243,10 @@ void Image::replace(const Color & from, const Color & to)
+ 
+ void Image::upload_texture()
+ {
++#ifdef ESA_PCM_BANK
++    // A long-lived sprite may still select the same animation after eviction.
++    if (!tex && !image && alpha.data && screen_frame(this)) load();
++#endif
+     if (tex != 0 || image == NULL)
+         return;
+ 
+@@ -187,15 +254,24 @@ void Image::upload_texture()
+     // create alpha mask
+     int size = width * height;
+     BaseBitArray::word_t * data;
+-    data = (BaseBitArray::word_t*)malloc(GET_BITARRAY_SIZE(size));
++    data = alpha.data ? alpha.data : (BaseBitArray::word_t*)malloc(GET_BITARRAY_SIZE(size));
++    if (!data) return;
+     int i = 0;
+     int ii = 0;
+     unsigned char c;
++#ifdef ESA_PSP_KEYS
++    unsigned all_alpha=255, any_alpha=0, partial=0;
++#endif
+ 
+     while (i < size) {
+         BaseBitArray::word_t word = 0;
+         for (BaseBitArray::word_t m = 1UL; m != 0UL; m <<= 1UL) {
+             c = ((unsigned char*)(((unsigned int*)image) + i))[3];
++#ifdef ESA_PSP_KEYS
++            all_alpha &= c;
++            any_alpha |= c;
++            partial |= (c!=0 && c!=255);
++#endif
+             if (c != 0)
+                 word |= m;
+             ++i;
+@@ -212,6 +288,22 @@ void Image::upload_texture()
+     gl_width = width;
+     gl_height = height;
+ 
++#ifdef ESA_PSP_KEYS
++    if (!(flags & KEEP)) {
++        // The software renderer owns malloc-compatible straight RGBA pixels.
++        const PspAlpha kind=all_alpha==255 ? PSP_OPAQUE : !any_alpha ? PSP_EMPTY :
++                            partial ? PSP_MIXED : PSP_BINARY;
++        tex = psp_take_pixels(image, gl_width, gl_height, kind);
++        if (tex) {
++            image = NULL;
++            Render::set_filter(tex, (flags & LINEAR_FILTER) != 0);
++        } else {
++            free(alpha.data);
++            alpha.data = NULL;
++        }
++        return;
++    }
++#endif
+     tex = Render::create_tex(image, Render::RGBA, gl_width, gl_height);
+     Render::set_filter(tex, (flags & LINEAR_FILTER) != 0);
+ 
+@@ -279,6 +371,13 @@ void Image::draw(int x, int y, Color color,
+         return;
+     }
+ 
++#ifdef ESA_PSP_KEYS
++    if (handle >= 5224 && handle <= 5235 && width == 32 && height == 32) {
++        extern bool esa_draw_ray(unsigned, unsigned, int, int, int, int, Color, float, float, float);
++        if (esa_draw_ray(tex, handle-5224, x, y, hotspot_x, hotspot_y, color,
++                         rad(angle), scale_x, scale_y)) return;
++    }
++#endif
+     float r = rad(angle);
+     float c = cos(r);
+     float s = sin(r);
+@@ -359,6 +458,10 @@ void Image::draw(int x, int y, int src_x, int src_y, int w, int h, Color c)
+             return;
+     }
+ 
++#ifdef ESA_PSP_KEYS
++    if ((c.r & c.g & c.b & c.a) == 255 && psp_blit_region(tex,x,y,src_x,src_y,w,h))
++        return;
++#endif
+     int x2 = x + w;
+     int y2 = y + h;
+ 
+@@ -480,6 +583,10 @@ void FileImage::load_file()
+ 
+ static Image * internal_images[IMAGE_COUNT];
+ 
++#ifdef ESA_PCM_BANK
++#include "room_bank.inc"
++#endif
++
+ typedef hash_map<std::string, FileImage*> ImageCache;
+ static ImageCache image_cache;
+ 
+@@ -499,6 +606,12 @@ Image * get_internal_image(unsigned int i)
+ Image * get_image_cache(const std::string & filename, int hot_x, int hot_y,
+                         int act_x, int act_y, TransparentColor color)
+ {
++#ifdef ESA_PCM_BANK
++    if (const auto *entry=esa_room::find(filename)) {
++        if (!entry->depth)
++            if (Image *tiles=esa_room::tileset(*entry)) return tiles;
++    }
++#endif
+     FileImage * image;
+     ImageCache::const_iterator it = image_cache.find(filename);
+     if (it == image_cache.end()) {
+@@ -511,7 +624,7 @@ Image * get_image_cache(const std::string & filename, int hot_x, int hot_y,
+             delete image;
+             image = NULL;
+         }
+-        image_cache[filename] = image;
++        if (image) image_cache[filename] = image;
+     } else {
+         image = it->second;
+     }
+diff --git a/Chowdren/base/media.cpp b/Chowdren/base/media.cpp
+index 77baf6b..7386af3 100644
+--- a/Chowdren/base/media.cpp
++++ b/Chowdren/base/media.cpp
+@@ -59,6 +59,18 @@ public:
+     }
+ };
+ 
++#ifdef ESA_PCM_BANK
++class PcmSoundData : public SoundData
++{
++public:
++    explicit PcmSoundData(unsigned id) : SoundData(id) {}
++    void load(ChowdrenAudio::SoundBase **source) override
++    {
++        *source = ChowdrenAudio::play_pcm(id);
++    }
++};
++#endif
++
+ class SoundCache : public SoundData
+ {
+ public:
+@@ -230,6 +242,12 @@ bool Channel::is_stopped()
+ 
+ void Media::init()
+ {
++#ifdef ESA_PCM_BANK
++    ChowdrenAudio::open_pcm_bank();
++    for (int i = 0; i < SOUND_COUNT; ++i)
++        sounds[i] = new PcmSoundData(i);
++    ChowdrenAudio::open_audio();
++#else
+     ChowdrenAudio::open_audio();
+ 
+     AssetFile fp;
+@@ -238,6 +256,7 @@ void Media::init()
+         fp.set_item(i, AssetFile::SOUND_DATA);
+         add_cache(i, fp);
+     }
++#endif
+ }
+ 
+ void Media::stop()
+@@ -249,6 +268,9 @@ void Media::stop()
+     }
+ 
+     ChowdrenAudio::close_audio();
++#ifdef ESA_PCM_BANK
++    ChowdrenAudio::close_pcm_bank();
++#endif
+ }
+ 
+ void Media::play(SoundData * data, int channel, int loop)
+@@ -524,8 +546,13 @@ bool Media::is_channel_valid(unsigned int channel)
+ 
+ #define WAV_STREAM_THRESHOLD_MB 0.2
+ 
++#if defined(__PSP__) || defined(CHOWDREN_PSP_STREAMS)
++#define OGG_STREAM_THRESHOLD 0
++#define WAV_STREAM_THRESHOLD 12288
++#else
+ #define OGG_STREAM_THRESHOLD (OGG_STREAM_THRESHOLD_MB * 1024 * 1024)
+ #define WAV_STREAM_THRESHOLD (WAV_STREAM_THRESHOLD_MB * 1024 * 1024)
++#endif
+ 
+ void Media::add_file(unsigned int id, const std::string & fn)
+ {
+diff --git a/Chowdren/base/movement.cpp b/Chowdren/base/movement.cpp
+index 40d64ae..35e2dc3 100644
+--- a/Chowdren/base/movement.cpp
++++ b/Chowdren/base/movement.cpp
+@@ -337,7 +337,7 @@ StaticMovement::StaticMovement(FrameObject * instance)
+ // BallMovement
+ 
+ BallMovement::BallMovement(FrameObject * instance)
+-: Movement(instance), speed_change(0.0), stop_speed(0)
++: Movement(instance), speed_change(0.0), stop_speed(0), has_back_col(false)
+ {
+ 
+ }
+diff --git a/Chowdren/base/objects/advdir.cpp b/Chowdren/base/objects/advdir.cpp
+index 7d19704..a611aaa 100644
+--- a/Chowdren/base/objects/advdir.cpp
++++ b/Chowdren/base/objects/advdir.cpp
+@@ -38,7 +38,7 @@ void AdvancedDirection::find_closest(QualifierList & instances, int x, int y)
+ 
+ FixedValue AdvancedDirection::get_closest(int n)
+ {
+-    return closest->get_fixed();
++    return FixedValue(closest);
+ }
+ 
+ float AdvancedDirection::get_object_angle(FrameObject * a, FrameObject * b)
+diff --git a/Chowdren/base/objects/arrayext.cpp b/Chowdren/base/objects/arrayext.cpp
+index 5f81fab..47ebec6 100644
+--- a/Chowdren/base/objects/arrayext.cpp
++++ b/Chowdren/base/objects/arrayext.cpp
+@@ -4,6 +4,9 @@
+ #include "datastream.h"
+ #include <algorithm>
+ #include "stringcommon.h"
++#ifdef ESA_PCM_BANK
++#include "room_bank.h"
++#endif
+ 
+ // ArrayObject
+ 
+@@ -34,6 +37,26 @@ void ArrayObject::initialize(bool numeric, int offset, int x, int y, int z)
+ 
+ void ArrayObject::load(const std::string & filename)
+ {
++#ifdef ESA_PCM_BANK
++    if (const auto *room = esa_room::find(filename)) {
++        static_assert(sizeof(ArrayNumber)==4, "Expected 32-bit cells");
++        if (room->depth && data.is_numeric) {
++            // Smaller five-layer rooms must not shrink the allocation
++            // required by the next room.
++            const unsigned capacity=esa_room::room_capacity();
++            if (!data.array || data.capacity<capacity) {
++                delete[] data.array;
++                data.array=new ArrayNumber[capacity];
++                data.capacity=capacity;
++            }
++            data.x_size=room->w;
++            data.y_size=room->h;
++            data.z_size=room->depth;
++            data.offset=0;
++            if (esa_room::unpack(*room,data.array)) return;
++        }
++    }
++#endif
+     FSFile fp(convert_path(filename).c_str(), "r");
+     if (!fp.is_open()) {
+         std::cout << "Could not load data.array " << filename << std::endl;
+@@ -76,6 +99,18 @@ void ArrayObject::load(const std::string & filename)
+     data.strings = NULL;
+     clear();
+ 
++#if defined(ESA_PSP_KEYS) && !defined(CHOWDREN_ARRAYEXT_DOUBLES)
++    // Both the PSP and the native test runner store signed int32 little-endian.
++    // Fusion room layouts are contiguous. Avoid up to 33,600 tiny fread calls.
++    static_assert(sizeof(ArrayNumber) == 4, "Expected 32-bit array values");
++    if (data.is_numeric) {
++        const size_t count = size_t(data.x_size) * data.y_size * data.z_size;
++        size_t bytes = fp.read(data.array, count * sizeof(ArrayNumber));
++        if (bytes % sizeof(ArrayNumber))
++            data.array[bytes / sizeof(ArrayNumber)] = 0;
++        return;
++    }
++#endif
+     for (int i = 0; i < data.x_size * data.y_size * data.z_size; i++) {
+         if (data.is_numeric) {
+             data.array[i] = ArrayNumber(stream.read_int32());
+@@ -217,9 +252,16 @@ void ArrayObject::clear()
+ {
+     if (data.is_numeric) {
+         delete[] data.array;
++#ifdef ESA_PCM_BANK
++        data.capacity=data.x_size*data.y_size*data.z_size;
++        if (data.x_size==80 && data.y_size==60 && data.z_size==7)
++            data.capacity=std::max(data.capacity,esa_room::room_capacity());
++        data.array=new ArrayNumber[data.capacity]();
++#else
+         data.array = new ArrayNumber[data.x_size *
+                                      data.y_size *
+                                      data.z_size]();
++#endif
+     } else {
+         delete[] data.strings;
+         data.strings = new std::string[data.x_size *
+diff --git a/Chowdren/base/objects/arrayext.h b/Chowdren/base/objects/arrayext.h
+index f9be209..1806c62 100644
+--- a/Chowdren/base/objects/arrayext.h
++++ b/Chowdren/base/objects/arrayext.h
+@@ -28,6 +28,9 @@ public:
+         int offset;
+         bool is_numeric;
+         ArrayNumber * array;
++#ifdef ESA_PCM_BANK
++        unsigned capacity = 0;
++#endif
+         std::string * strings;
+         int x_size, y_size, z_size;
+         int x_pos, y_pos, z_pos;
+diff --git a/Chowdren/base/objects/counter.cpp b/Chowdren/base/objects/counter.cpp
+index a27e49c..36c8a25 100644
+--- a/Chowdren/base/objects/counter.cpp
++++ b/Chowdren/base/objects/counter.cpp
+@@ -2,6 +2,9 @@
+ #include "collision.h"
+ #include <iomanip>
+ #include "common.h"
++#ifdef ESA_PSP_KEYS
++#include "objects.h"
++#endif
+ 
+ // Counter
+ 
+@@ -103,6 +106,21 @@ void Counter::set(double value)
+         collision = new OffsetInstanceBox(this);
+ 
+     if (type == IMAGE_COUNTER) {
++#ifdef ESA_PSP_KEYS
++        // Map and save slots use separate clocks. Only format whole units
++        // here, leaving the underlying value available to Fusion events.
++        if (id==TUNNIT_50_type || id==MINUUTIT_51_type ||
++            id==Counter11_373_type || id==Counter13_599_type)
++            value=int(value);
++        if(value>=0 && value<100 && value==int(value) && zero_pad==2){
++            char digits[2]={char('0'+int(value)/10),char('0'+int(value)%10)};
++            if(cached_string.size()!=2 || cached_string[0]!=digits[0] || cached_string[1]!=digits[1]){
++                cached_string.assign(digits,2);
++                calculate_box();
++            }
++            return;
++        }
++#endif
+         std::ostringstream str;
+         if (zero_pad > 0)
+             str << std::setw(zero_pad) << std::setfill('0') << value;
+diff --git a/Chowdren/base/objects/ini.cpp b/Chowdren/base/objects/ini.cpp
+index cf0b96d..c542df7 100644
+--- a/Chowdren/base/objects/ini.cpp
++++ b/Chowdren/base/objects/ini.cpp
+@@ -7,6 +7,9 @@
+ #include "fileio.h"
+ #include "frame.h"
+ #include "path.h"
++#ifdef ESA_PSP_KEYS
++#include "checkpoint.h"
++#endif
+ 
+ #ifdef CHOWDREN_CACHE_INI
+ #include "types.h"
+@@ -121,6 +124,17 @@ void INI::parse_handler(const std::string & section, const std::string & name,
+ {
+     if (!overwrite && has_item(section, name))
+         return;
++#ifdef ESA_PSP_KEYS
++    // The original tutorial spells out both desktop input methods here.
++    static const char old_hint[] = "pressing escape, or |9 on the gamepad!";
++    const size_t pos = value.find(old_hint);
++    if (pos != std::string::npos) {
++        std::string line = value;
++        line.replace(pos, sizeof(old_hint)-1, "pressing %l#!");
++        (*data)[section][name] = line;
++        return;
++    }
++#endif
+ #ifdef CHOWDREN_INI_FILTER_QUOTES
+     if (value[0] == '"' && *value.rbegin() == '"') {
+         (*data)[section][name] = value.substr(1, value.size() - 2);
+@@ -160,16 +174,48 @@ inline bool can_trim(const std::string & value)
+     return !value.empty() && value[0] == ' ';
+ }
+ 
++// Fusion's Windows INI reader ignores case in both section and item names.
++// Keep exact hits cheap and leave the bytes of dialogue and save data intact.
++template <typename Map>
++static typename Map::const_iterator find_ini_name(const Map &map,
++                                                  const std::string &name)
++{
++    const auto exact = map.find(name);
++#ifdef ESA_PSP_KEYS
++    if (exact == map.end()) {
++        const auto fold = [](unsigned char c) {
++            return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : int(c);
++        };
++        size_t letter = 0;
++        while (letter < name.size() &&
++               (fold(name[letter]) < 'a' || fold(name[letter]) > 'z'))
++            ++letter;
++        if (letter == name.size())
++            return exact;
++        for (auto it = map.begin(); it != map.end(); ++it) {
++            if (it->first.size() != name.size())
++                continue;
++            size_t i = 0;
++            while (i < name.size() && fold(it->first[i]) == fold(name[i]))
++                ++i;
++            if (i == name.size())
++                return it;
++        }
++    }
++#endif
++    return exact;
++}
++
+ const std::string & INI::get_string_default(const std::string & group,
+                                             const std::string & item,
+                                             const std::string & def)
+ {
+     if (can_trim(group) || can_trim(item))
+         return get_string_default(trim_spaces(group), trim_spaces(item), def);
+-    SectionMap::const_iterator it = data->find(group);
++    SectionMap::const_iterator it = find_ini_name(*data, group);
+     if (it == data->end())
+         return def;
+-    OptionMap::const_iterator new_it = (*it).second.find(item);
++    OptionMap::const_iterator new_it = find_ini_name(it->second, item);
+     if (new_it == (*it).second.end())
+         return def;
+     return (*new_it).second;
+@@ -380,6 +426,9 @@ void INI::load_file(const std::string & fn, bool read_only, bool merge,
+         << std::endl;
+     platform_create_directories(get_path_dirname(filename));
+ 
++#ifdef ESA_PSP_KEYS
++    if (filename.find("./save/")==0) esa_checkpoint::recover(filename);
++#endif
+     std::string new_data;
+     if (!encrypt_key.empty() || use_compression) {
+         bool decompressed = false;
+@@ -485,6 +534,13 @@ void INI::save_file(const std::string & fn, bool force)
+         return;
+ #endif
+ 
++#ifdef ESA_PSP_KEYS
++    if (filename.find("./save/")==0) {
++        changed = !esa_checkpoint::write(filename,outs.data(),outs.size());
++        if (changed) std::cerr << "Checkpoint write failed: " << filename << std::endl;
++        return;
++    }
++#endif
+     FSFile fp(filename.c_str(), "w");
+     if (!fp.is_open()) {
+         std::cout << "Could not save INI file: " << filename << std::endl;
+diff --git a/Chowdren/base/objects/iniparser.cpp b/Chowdren/base/objects/iniparser.cpp
+index ebf64be..aaa4352 100644
+--- a/Chowdren/base/objects/iniparser.cpp
++++ b/Chowdren/base/objects/iniparser.cpp
+@@ -146,6 +146,12 @@ int ini_parse_string(const std::string & s,
+                     error = lineno;
+             } else if (!error) {
+                 /* No '=' or ':' found on name[=:]value line */
++#ifdef ESA_PSP_KEYS
++                // Dialogue.lar contains two sections of plain author notes.
++                if (!strcmp(section, "ABOUT THE TEXT BELOW") ||
++                    !strcmp(section, "???"))
++                    continue;
++#endif
+                 error = lineno;
+             }
+         }
+diff --git a/Chowdren/base/objects/surface.cpp b/Chowdren/base/objects/surface.cpp
+index db82b0d..be79754 100644
+--- a/Chowdren/base/objects/surface.cpp
++++ b/Chowdren/base/objects/surface.cpp
+@@ -6,6 +6,9 @@
+ #include "mathcommon.h"
+ #include "common.h"
+ 
++#ifdef ESA_PSP_KEYS
++#include "map_mask.h"
++#endif
+ // SurfaceObject
+ 
+ #define SURFACE_FBO_WIDTH WINDOW_WIDTH
+@@ -21,6 +24,9 @@ SurfaceObject::SurfaceObject(int x, int y, int type_id)
+   use_fbo_blit(false), use_image_blit(false), vert_index(0), src_width(-1),
+   src_height(-1), use_blur(false)
+ {
++#ifdef ESA_PSP_KEYS
++    if(id==125){fog[0].reset(0);fog[1].reset(1);}
++#endif
+     if (!has_fbo) {
+         has_fbo = true;
+         surface_fbo.init(SURFACE_FBO_WIDTH, SURFACE_FBO_HEIGHT);
+@@ -35,6 +41,9 @@ SurfaceObject::~SurfaceObject()
+ 
+ void SurfaceObject::draw()
+ {
++#ifdef ESA_PSP_KEYS
++    if(id==125){if(unsigned(displayed_index)<2)fog[displayed_index].draw(x,y,displayed_index?Color(8,8,8):Color(21,24,31));return;}
++#endif
+     if (!quads.empty()) {
+         begin_draw();
+ 
+@@ -232,6 +241,9 @@ void SurfaceObject::load(const std::string & filename,
+ 
+ void SurfaceObject::load(const std::string & filename)
+ {
++#ifdef ESA_PSP_KEYS
++    if(id==125){if(unsigned(selected_index)<2){auto &m=fog[selected_index];load_failed=!m.transfer(filename,false);if(load_failed)m.reset(selected_index);}return;}
++#endif
+     if (selected_image == NULL)
+         return;
+     Color old_trans = selected_image->transparent;
+@@ -392,6 +404,9 @@ void SurfaceObject::create_alpha(int index)
+ 
+ void SurfaceObject::clear(const Color & color)
+ {
++#ifdef ESA_PSP_KEYS
++    if(id==125){if(unsigned(selected_index)<2)fog[selected_index].reset(selected_index);return;}
++#endif
+     quads.clear();
+     clear_color = color;
+ }
+@@ -445,6 +460,9 @@ void SurfaceObject::apply_matrix(double div, double offset, double iterations,
+ void SurfaceObject::save(const std::string & filename,
+                          const std::string & ext)
+ {
++#ifdef ESA_PSP_KEYS
++    if(id==125){if(unsigned(selected_index)<2)fog[selected_index].transfer(filename,true);return;}
++#endif
+     std::cout << "Surface save not implemented: " << filename << std::endl;
+ }
+ 
+@@ -504,6 +522,9 @@ void SurfaceObject::clear_alpha(int index)
+ void SurfaceObject::draw_rect(int x, int y, int w, int h, Color color,
+                               int outline_size, Color outline)
+ {
++#ifdef ESA_PSP_KEYS
++    if(id==125){if(unsigned(selected_index)<2)fog[selected_index].reveal(x,y,w,h);return;}
++#endif
+     SurfaceQuad quad;
+     quad.points[0].x = x;
+     quad.points[0].y = y;
+diff --git a/Chowdren/base/overlap.cpp b/Chowdren/base/overlap.cpp
+index f591990..9313b3b 100644
+--- a/Chowdren/base/overlap.cpp
++++ b/Chowdren/base/overlap.cpp
+@@ -303,6 +303,18 @@ inline bool overlap_impl(QualifierList & list1, QualifierList & list2)
+         return false;
+     StackBitArray temp = CREATE_BITARRAY_ZERO(size);
+ 
++    // Empty object types contribute zero to temp_offset. Skip them once
++    // per query, preserving selection order and the original bit indices.
++    ObjectList *occupied[128];
++    ObjectList **lists = list1.items;
++    int count = list1.count;
++    if (count <= 128 && count > 4 && list2.size() > 2) {
++        count = 0;
++        for (int i = 0; i < list1.count; ++i)
++            if (list1.items[i]->size()) occupied[count++] = list1.items[i];
++        lists = occupied;
++    }
++
+     bool ret = false;
+     for (QualifierIterator it1(list2); !it1.end(); ++it1) {
+         FrameObject * instance = *it1;
+@@ -313,14 +325,20 @@ inline bool overlap_impl(QualifierList & list1, QualifierList & list2)
+         bool added = false;
+ 
+         int temp_offset = 0;
+-        for (int i = 0; i < list1.count; i++) {
+-            ObjectList & list = *list1.items[i];
++        for (int i = 0; i < count; i++) {
++            ObjectList & list = *lists[i];
+             for (ObjectIterator it2(list); !it2.end(); ++it2) {
+                 FrameObject * other = *it2;
+                 if (other->collision == NULL) {
+                     it2.deselect();
+                     continue;
+                 }
++#ifndef CHOWDREN_DEFER_COLLISIONS
++                // Same initial rejection as collide_template<true>, before
++                // calling out to FrameObject::overlaps for every distant tile.
++                if (!collides(other->collision->aabb, instance->collision->aabb))
++                    continue;
++#endif
+                 if (!overlap_impl<save>(other, instance))
+                     continue;
+                 added = ret = true;
+diff --git a/Chowdren/chowdren/converter.py b/Chowdren/chowdren/converter.py
+index d8edac8..a3cca32 100644
+--- a/Chowdren/chowdren/converter.py
++++ b/Chowdren/chowdren/converter.py
+@@ -1107,7 +1107,7 @@ class Converter(object):
+             if not game.images:
+                 continue
+             for image in game.images.itemDict.itervalues():
+-                pil_image = Image.fromstring('RGBA', (image.width,
++                pil_image = Image.frombytes('RGBA', (image.width,
+                     image.height), image.getImageData())
+ 
+                 handle = (image.handle, game_index)
+diff --git a/Chowdren/chowdren/imageworker.py b/Chowdren/chowdren/imageworker.py
+index a17e040..7575345 100644
+--- a/Chowdren/chowdren/imageworker.py
++++ b/Chowdren/chowdren/imageworker.py
+@@ -1,4 +1,4 @@
+-from mmfparser import zopfli
++import zlib as zopfli
+ 
+ def worker(in_queue):
+     while True:
+@@ -8,4 +8,5 @@ def worker(in_queue):
+         data, index, p, cache_path = obj
+         print 'Compressing %s (%s)' % (index, p)
+         data = zopfli.compress(data)
+-        open(cache_path, 'wb').write(data)
++        with open(cache_path, 'wb') as fp:
++            fp.write(data)
+diff --git a/Chowdren/chowdren/platforms/common.py b/Chowdren/chowdren/platforms/common.py
+index 7de48c7..bacc705 100644
+--- a/Chowdren/chowdren/platforms/common.py
++++ b/Chowdren/chowdren/platforms/common.py
+@@ -1,7 +1,5 @@
+ from cStringIO import StringIO
+ from mmfparser.bytereader import ByteReader
+-from mmfparser.webp import encode
+-from mmfparser import zopfli
+ import zlib
+ import sys
+ 
+@@ -11,14 +9,12 @@ class Platform(object):
+     def __init__(self, converter):
+         self.converter = converter
+         self.initialize()
+-        if hasattr(sys, 'frozen'):
+-            self.compress = zlib.compress
+-        else:
+-            self.compress = zopfli.compress
++        self.compress = zlib.compress
+         self.problem_images = 0
+ 
+     def get_image(self, image):
+         if self.converter.config.use_webp():
++            from mmfparser.webp import encode
+             webp = encode(image.tobytes('raw', 'RGBA'),
+                           image.size[0], image.size[1])
+             return webp
+diff --git a/Chowdren/chowdren/shader.py b/Chowdren/chowdren/shader.py
+index fd4d549..b720c87 100644
+--- a/Chowdren/chowdren/shader.py
++++ b/Chowdren/chowdren/shader.py
+@@ -24,6 +24,8 @@ NATIVE_SHADERS = {
+     'Add' : 'additive',
+     'ColorMixer.fx' : 'mixer',
+     'Looki Offset.fx' : 'offset',
++    # ESA embeds the same pixel-scaled background displacement equation.
++    'OffsetPx.fx' : 'offset',
+     'CS_Hue.fx' : 'hue',
+     'DodgeBlur.fx' : 'dodgeblur',
+     'Mono' : 'monochrome',
+diff --git a/Chowdren/chowdren/writers/events/system.py b/Chowdren/chowdren/writers/events/system.py
+index 48623cf..be19c15 100644
+--- a/Chowdren/chowdren/writers/events/system.py
++++ b/Chowdren/chowdren/writers/events/system.py
+@@ -2041,9 +2041,13 @@ class ApplicationPath(ExpressionWriter):
+     def get_string(self):
+         converter = self.converter
+         items = converter.expression_items
++        if converter.item_index + 1 >= len(items):
++            return 'get_app_path()'
+         next_exp = items[converter.item_index + 1]
+         if next_exp.getName() != 'Plus':
+             return 'get_app_path()'
++        if converter.item_index + 2 >= len(items):
++            return 'get_app_path()'
+         next_exp = items[converter.item_index + 2]
+         if next_exp.getName() != 'String':
+             return 'get_app_path()'
+diff --git a/Chowdren/chowdren/writers/extensions/Platform.py b/Chowdren/chowdren/writers/extensions/Platform.py
+index ce91f43..cb03671 100644
+--- a/Chowdren/chowdren/writers/extensions/Platform.py
++++ b/Chowdren/chowdren/writers/extensions/Platform.py
+@@ -80,9 +80,11 @@ actions = make_table(ActionMethodWriter, {
+     12 : '.gravity = %s',
+     13 : '.jump_strength = %s',
+     14 : '.jump_hold_height = %s',
++    15 : '.step_up = %s',
+     16 : 'jump_in_air',
+     17 : '.paused = true',
+     18 : '.paused = false',
++    19 : '.slope_correction = %s',
+     20 : '.add_x_vel = %s',
+     21 : 'set_add_y_vel'
+     # 21 : '.add_y_vel = %s'
+@@ -91,6 +93,7 @@ actions = make_table(ActionMethodWriter, {
+ 
+ conditions = make_table(ConditionMethodWriter, {
+     0 : TrueCondition,
++    1 : TrueCondition,
+     2 : '.on_ground',
+     3 : 'is_jumping',
+     4 : 'is_falling',
+@@ -101,13 +104,15 @@ conditions = make_table(ConditionMethodWriter, {
+ expressions = make_table(ExpressionMethodWriter, {
+     0 : '.x_vel',
+     1 : '.y_vel',
+-    2 : '.max_y_vel',
+-    3 : '.max_x_vel',
++    2 : '.max_x_vel',
++    3 : '.max_y_vel',
+     4 : '.x_accel',
+     5 : '.x_decel',
+     6 : '.gravity',
+     7 : '.jump_strength',
+     8 : '.jump_hold_height',
++    9 : '.step_up',
++    10 : '.slope_correction',
+     11 : '.add_x_vel',
+     12 : '.add_y_vel',
+ 
+diff --git a/Chowdren/chowdren/writers/extensions/SoundPlayer.py b/Chowdren/chowdren/writers/extensions/SoundPlayer.py
+index 63f9a1d..f8c485c 100644
+--- a/Chowdren/chowdren/writers/extensions/SoundPlayer.py
++++ b/Chowdren/chowdren/writers/extensions/SoundPlayer.py
+@@ -1,28 +1,40 @@
++# Used SoundPlayer.mfx operations: 7 = stop by name, 13 = parameterized play.
++# No legacy play_name stubs: policy/backend implementations are compiled sources.
+ from chowdren.writers.objects import ObjectWriter
+-
+-from chowdren.common import get_animation_name, to_c, make_color
+-
+-from chowdren.writers.events import (ActionMethodWriter, ConditionMethodWriter,
+-    ExpressionMethodWriter, make_table)
+-
+-class Util(ObjectWriter):
+-    class_name = 'Utility'
+-    static = True
+-
+-    def write_init(self, writer):
+-        pass
+-
+-actions = make_table(ActionMethodWriter, {
+-    0 : 'media.play_name(%s, %s-1, %s)',
+-    1 : 'media.play_name(%s, %s-1)',
+-    3 : 'media.add_file'
+-})
+-
+-conditions = make_table(ConditionMethodWriter, {
+-})
+-
+-expressions = make_table(ExpressionMethodWriter, {
+-})
+-
+-def get_object():
+-    return Util
+\ No newline at end of file
++from chowdren.writers.events import ActionMethodWriter,make_table
++import json
++
++class SoundPlayer(ObjectWriter):
++    class_name='FrameObject'
++    filename='esa/soundplayer_adapter'
++    static=True
++
++    def get_sources(self):
++        return ['esa/soundplayer_adapter.cpp','esa/sound_player.cpp']
++
++    def write_frame(self,writer):
++        converter=self.converter
++        if getattr(converter,'esa_sound_names_written',False):return
++        converter.esa_sound_names_written=True
++        names=sorted(converter.assets.sound_ids.items())
++        for name,value in names:
++            if any(ord(c)>127 or ord(c)<32 for c in name):
++                raise NotImplementedError('Non-ASCII sound name needs the original runtime locale rules')
++        header=converter.open_code('esa_sound_names.h')
++        header.start_guard('ESA_SOUND_NAMES_H')
++        header.putln('#include "assets.h"')
++        header.putln('#include "esa/sound_player.h"')
++        header.putln('static const esa::SoundName esa_sound_names[] = {')
++        for name,value in names:header.putln('{%s, %s},'%(json.dumps(name),value))
++        header.putln('};')
++        header.putln('static const unsigned esa_sound_name_count = %d;'%len(names))
++        header.close_guard('ESA_SOUND_NAMES_H')
++        header.close()
++
++class GlobalAction(ActionMethodWriter):
++    has_object=False
++
++actions=make_table(GlobalAction,{7:'esa::soundplayer_stop',13:'esa::soundplayer_play'})
++conditions={}
++expressions={}
++def get_object():return SoundPlayer
+diff --git a/mmfparser/data/chunkloaders/imagebank.pyx b/mmfparser/data/chunkloaders/imagebank.pyx
+index 7459cb4..ee1848c 100644
+--- a/mmfparser/data/chunkloaders/imagebank.pyx
++++ b/mmfparser/data/chunkloaders/imagebank.pyx
+@@ -434,9 +434,44 @@ cdef class ImageItem(DataLoader):
+             self.transparent = newReader.readColor()
+ 
+         cdef int decompressed
+-        data = newReader.read()
+-        self.rawImage=ByteReader()
+-        self.rawImage.write(data)
++        if self.flags['LZX']:
++            decompressed = newReader.readInt()
++            data = zlib.decompress(newReader.read())
++            if len(data) != decompressed:
++                raise ValueError('image decompressed size mismatch')
++        else:
++            data = newReader.read()
++        self.rawImage = ByteReader(data)
++        self.decode_raw()
++
++    cdef decode_raw(self):
++        # Restore the pixel decoder present in this repository's older copy.
++        # Keep rawImage as well, since the MFA writer uses the original format.
++        cdef BasePoint pointClass
++        cdef int width = self.width
++        cdef int height = self.height
++        cdef bytes readerData = str(self.rawImage)
++        cdef char * data = readerData
++        if self.graphicMode in (2, 3):
++            pointClass = index_point
++            self.indexed = True
++        elif self.graphicMode == 4:
++            pointClass = point_instance
++            self.indexed = False
++        elif self.graphicMode == 6:
++            pointClass = fifteen_point
++            self.indexed = False
++        elif self.graphicMode == 7:
++            pointClass = sixteen_point
++            self.indexed = False
++        else:
++            raise ValueError('unsupported image graphic mode %d' % self.graphicMode)
++        if self.flags['RLE'] or self.flags['RLEW'] or self.flags['RLET']:
++            self.image, imageSize = read_rle(data, width, height, pointClass)
++        else:
++            self.image, imageSize = read_rgb(data, width, height, pointClass)
++        if self.flags['Alpha']:
++            self.alpha = read_alpha(data, width, height, imageSize)
+         
+     def write(self, reader):
+         self.flags['LZX'] = True
+@@ -477,6 +512,8 @@ cdef class ImageItem(DataLoader):
+         return foo
+     
+     def getImageData(self, frame = None, **kw):
++        if self.image is None:
++            self.decode_raw()
+         foo = getImageData(self, frame)
+         self.unload()
+         return foo
